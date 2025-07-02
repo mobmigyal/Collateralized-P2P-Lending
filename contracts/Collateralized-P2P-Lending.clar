@@ -1,0 +1,184 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-insufficient-balance (err u101))
+(define-constant err-invalid-amount (err u102))
+(define-constant err-loan-not-found (err u103))
+(define-constant err-loan-active (err u104))
+(define-constant err-unauthorized (err u105))
+(define-constant err-loan-expired (err u106))
+(define-constant err-insufficient-collateral (err u107))
+
+(define-data-var platform-fee uint u1)
+(define-data-var min-collateral-ratio uint u150)
+
+(define-map Loans
+    { loan-id: uint }
+    {
+        borrower: principal,
+        lender: principal,
+        amount: uint,
+        collateral: uint,
+        interest-rate: uint,
+        duration: uint,
+        start-height: uint,
+        status: (string-ascii 20),
+    }
+)
+
+(define-map UserLoans
+    principal
+    (list 10 uint)
+)
+
+(define-map CollateralVault
+    principal
+    uint
+)
+
+(define-private (transfer-stx
+        (amount uint)
+        (sender principal)
+        (recipient principal)
+    )
+    (stx-transfer? amount sender recipient)
+)
+
+(define-private (get-current-height)
+    burn-block-height
+)
+
+(define-read-only (get-loan (loan-id uint))
+    (map-get? Loans { loan-id: loan-id })
+)
+
+(define-read-only (get-user-loans (user principal))
+    (default-to (list) (map-get? UserLoans user))
+)
+
+(define-read-only (get-collateral-balance (user principal))
+    (default-to u0 (map-get? CollateralVault user))
+)
+
+(define-public (set-platform-fee (new-fee uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= new-fee u100) err-invalid-amount)
+        (var-set platform-fee new-fee)
+        (ok true)
+    )
+)
+
+(define-public (deposit-collateral (amount uint))
+    (begin
+        (asserts! (> amount u0) err-invalid-amount)
+        (try! (transfer-stx amount tx-sender (as-contract tx-sender)))
+        (map-set CollateralVault tx-sender
+            (+ (get-collateral-balance tx-sender) amount)
+        )
+        (ok true)
+    )
+)
+
+(define-public (withdraw-collateral (amount uint))
+    (begin
+        (asserts! (>= (get-collateral-balance tx-sender) amount)
+            err-insufficient-balance
+        )
+        (try! (as-contract (transfer-stx amount (as-contract tx-sender) tx-sender)))
+        (map-set CollateralVault tx-sender
+            (- (get-collateral-balance tx-sender) amount)
+        )
+        (ok true)
+    )
+)
+
+(define-public (create-loan
+        (amount uint)
+        (collateral uint)
+        (interest-rate uint)
+        (duration uint)
+    )
+    (let (
+            (loan-id (len (get-user-loans tx-sender)))
+            (current-height (get-current-height))
+        )
+        (asserts! (and (> amount u0) (> collateral u0)) err-invalid-amount)
+        (asserts! (>= (get-collateral-balance tx-sender) collateral)
+            err-insufficient-collateral
+        )
+        (asserts! (<= interest-rate u100) err-invalid-amount)
+        (map-set Loans { loan-id: loan-id } {
+            borrower: tx-sender,
+            lender: tx-sender,
+            amount: amount,
+            collateral: collateral,
+            interest-rate: interest-rate,
+            duration: duration,
+            start-height: current-height,
+            status: "PENDING",
+        })
+        (map-set UserLoans tx-sender
+            (unwrap-panic (as-max-len? (append (get-user-loans tx-sender) loan-id) u10))
+        )
+        (map-set CollateralVault tx-sender
+            (- (get-collateral-balance tx-sender) collateral)
+        )
+        (ok loan-id)
+    )
+)
+
+(define-public (fund-loan (loan-id uint))
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (fee (/ (* (var-get platform-fee) (get amount loan)) u100))
+        )
+        (asserts! (is-eq (get status loan) "PENDING") err-loan-active)
+        (try! (transfer-stx (+ (get amount loan) fee) tx-sender (as-contract tx-sender)))
+        (map-set Loans { loan-id: loan-id }
+            (merge loan {
+                lender: tx-sender,
+                status: "ACTIVE",
+                start-height: (get-current-height),
+            })
+        )
+        (try! (as-contract (transfer-stx (get amount loan) (as-contract tx-sender)
+            (get borrower loan)
+        )))
+        (try! (as-contract (transfer-stx fee (as-contract tx-sender) contract-owner)))
+        (ok true)
+    )
+)
+
+(define-public (repay-loan (loan-id uint))
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (interest (/ (* (get amount loan) (get interest-rate loan)) u100))
+        )
+        (asserts! (is-eq (get borrower loan) tx-sender) err-unauthorized)
+        (asserts! (is-eq (get status loan) "ACTIVE") err-loan-not-found)
+        (try! (transfer-stx (+ (get amount loan) interest) tx-sender (get lender loan)))
+        (map-set Loans { loan-id: loan-id } (merge loan { status: "REPAID" }))
+        (map-set CollateralVault tx-sender
+            (+ (get-collateral-balance tx-sender) (get collateral loan))
+        )
+        (ok true)
+    )
+)
+
+(define-public (liquidate-loan (loan-id uint))
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (current-height (get-current-height))
+        )
+        (asserts! (is-eq (get status loan) "ACTIVE") err-loan-not-found)
+        (asserts!
+            (>= current-height (+ (get start-height loan) (get duration loan)))
+            err-unauthorized
+        )
+        (map-set Loans { loan-id: loan-id } (merge loan { status: "LIQUIDATED" }))
+        (map-set CollateralVault (get lender loan)
+            (+ (get-collateral-balance (get lender loan)) (get collateral loan))
+        )
+        (ok true)
+    )
+)
