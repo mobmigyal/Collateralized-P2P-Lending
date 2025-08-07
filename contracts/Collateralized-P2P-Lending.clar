@@ -7,9 +7,13 @@
 (define-constant err-unauthorized (err u105))
 (define-constant err-loan-expired (err u106))
 (define-constant err-insufficient-collateral (err u107))
+(define-constant err-loan-not-renewable (err u108))
+(define-constant err-max-renewals-reached (err u109))
 
 (define-data-var platform-fee uint u1)
 (define-data-var min-collateral-ratio uint u150)
+(define-data-var renewal-fee-percentage uint u5)
+(define-data-var max-renewals uint u3)
 
 (define-map Loans
     { loan-id: uint }
@@ -22,6 +26,7 @@
         duration: uint,
         start-height: uint,
         status: (string-ascii 20),
+        renewals-used: uint,
     }
 )
 
@@ -116,6 +121,7 @@
             duration: duration,
             start-height: current-height,
             status: "PENDING",
+            renewals-used: u0,
         })
         (map-set UserLoans tx-sender
             (unwrap-panic (as-max-len? (append (get-user-loans tx-sender) loan-id) u10))
@@ -178,6 +184,50 @@
         (map-set Loans { loan-id: loan-id } (merge loan { status: "LIQUIDATED" }))
         (map-set CollateralVault (get lender loan)
             (+ (get-collateral-balance (get lender loan)) (get collateral loan))
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (can-renew-loan (loan-id uint))
+    (match (get-loan loan-id)
+        loan (let (
+                (current-height (get-current-height))
+                (expiry-height (+ (get start-height loan) (get duration loan)))
+            )
+            (and
+                (is-eq (get status loan) "ACTIVE")
+                (< current-height expiry-height)
+                (< (get renewals-used loan) (var-get max-renewals))
+            )
+        )
+        false
+    )
+)
+
+(define-public (set-renewal-fee (new-fee uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (<= new-fee u50) err-invalid-amount)
+        (var-set renewal-fee-percentage new-fee)
+        (ok true)
+    )
+)
+
+(define-public (renew-loan (loan-id uint))
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (renewal-fee (/ (* (get amount loan) (var-get renewal-fee-percentage)) u100))
+            (current-height (get-current-height))
+        )
+        (asserts! (is-eq (get borrower loan) tx-sender) err-unauthorized)
+        (asserts! (can-renew-loan loan-id) err-loan-not-renewable)
+        (try! (transfer-stx renewal-fee tx-sender (get lender loan)))
+        (map-set Loans { loan-id: loan-id }
+            (merge loan {
+                start-height: current-height,
+                renewals-used: (+ (get renewals-used loan) u1),
+            })
         )
         (ok true)
     )
