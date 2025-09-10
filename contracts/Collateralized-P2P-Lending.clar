@@ -8,7 +8,10 @@
 (define-constant err-loan-expired (err u106))
 (define-constant err-insufficient-collateral (err u107))
 (define-constant err-loan-not-renewable (err u108))
-(define-constant err-max-renewals-reached (err u109))
+
+(define-constant err-bid-not-found (err u110))
+(define-constant err-bid-too-high (err u111))
+(define-constant err-loan-not-open-for-bids (err u112))
 
 (define-data-var platform-fee uint u1)
 (define-data-var min-collateral-ratio uint u150)
@@ -40,6 +43,22 @@
     uint
 )
 
+(define-map LoanBids
+    {
+        loan-id: uint,
+        bidder: principal,
+    }
+    {
+        interest-rate: uint,
+        bid-height: uint,
+    }
+)
+
+(define-map LoanBidders
+    { loan-id: uint }
+    (list 20 principal)
+)
+
 (define-private (transfer-stx
         (amount uint)
         (sender principal)
@@ -64,6 +83,28 @@
     (default-to u0 (map-get? CollateralVault user))
 )
 
+(define-read-only (get-loan-bid
+        (loan-id uint)
+        (bidder principal)
+    )
+    (map-get? LoanBids {
+        loan-id: loan-id,
+        bidder: bidder,
+    })
+)
+
+(define-read-only (get-loan-bidders (loan-id uint))
+    (default-to (list) (map-get? LoanBidders { loan-id: loan-id }))
+)
+
+(define-read-only (get-repayment-amount (loan-id uint))
+    (match (get-loan loan-id)
+        loan (+ (get amount loan)
+            (/ (* (get amount loan) (get interest-rate loan)) u100)
+        )
+        u0
+    )
+)
 (define-public (set-platform-fee (new-fee uint))
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
@@ -109,6 +150,10 @@
         )
         (asserts! (and (> amount u0) (> collateral u0)) err-invalid-amount)
         (asserts! (>= (get-collateral-balance tx-sender) collateral)
+            err-insufficient-collateral
+        )
+        (asserts!
+            (>= collateral (* amount (/ (var-get min-collateral-ratio) u100)))
             err-insufficient-collateral
         )
         (asserts! (<= interest-rate u100) err-invalid-amount)
@@ -231,4 +276,81 @@
         )
         (ok true)
     )
+)
+
+(define-public (place-bid
+        (loan-id uint)
+        (interest-rate uint)
+    )
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (current-bidders (get-loan-bidders loan-id))
+        )
+        (asserts! (is-eq (get status loan) "PENDING") err-loan-not-open-for-bids)
+        (asserts! (< interest-rate (get interest-rate loan)) err-bid-too-high)
+        (asserts! (> interest-rate u0) err-invalid-amount)
+        (map-set LoanBids {
+            loan-id: loan-id,
+            bidder: tx-sender,
+        } {
+            interest-rate: interest-rate,
+            bid-height: (get-current-height),
+        })
+        (if (is-none (index-of current-bidders tx-sender))
+            (map-set LoanBidders { loan-id: loan-id }
+                (unwrap-panic (as-max-len? (append current-bidders tx-sender) u20))
+            )
+            true
+        )
+        (ok true)
+    )
+)
+
+(define-public (accept-bid
+        (loan-id uint)
+        (chosen-bidder principal)
+    )
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (bid (unwrap! (get-loan-bid loan-id chosen-bidder) err-bid-not-found))
+            (fee (/ (* (var-get platform-fee) (get amount loan)) u100))
+        )
+        (asserts! (is-eq (get borrower loan) tx-sender) err-unauthorized)
+        (asserts! (is-eq (get status loan) "PENDING") err-loan-not-open-for-bids)
+        (try! (transfer-stx (+ (get amount loan) fee) chosen-bidder
+            (as-contract tx-sender)
+        ))
+        (map-set Loans { loan-id: loan-id }
+            (merge loan {
+                lender: chosen-bidder,
+                interest-rate: (get interest-rate bid),
+                status: "ACTIVE",
+                start-height: (get-current-height),
+            })
+        )
+        (try! (as-contract (transfer-stx (get amount loan) (as-contract tx-sender) tx-sender)))
+        (try! (as-contract (transfer-stx fee (as-contract tx-sender) contract-owner)))
+        (ok true)
+    )
+)
+
+(define-public (withdraw-bid (loan-id uint))
+    (let (
+            (loan (unwrap! (get-loan loan-id) err-loan-not-found))
+            (bid (unwrap! (get-loan-bid loan-id tx-sender) err-bid-not-found))
+        )
+        (asserts! (is-eq (get status loan) "PENDING") err-loan-not-open-for-bids)
+        (map-delete LoanBids {
+            loan-id: loan-id,
+            bidder: tx-sender,
+        })
+        (map-set LoanBidders { loan-id: loan-id }
+            (filter is-not-sender (get-loan-bidders loan-id))
+        )
+        (ok true)
+    )
+)
+
+(define-private (is-not-sender (bidder principal))
+    (not (is-eq bidder tx-sender))
 )
