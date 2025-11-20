@@ -118,32 +118,35 @@
         (total-volume uint)
     )
     (let (
-        (repayment-rate (if (is-eq total-loans u0) 
-            u100 
-            (/ (* successful-repayments u100) total-loans)
-        ))
-        (default-rate (if (is-eq total-loans u0) 
-            u0 
-            (/ (* defaults u100) total-loans)
-        ))
-        (volume-factor (if (< total-volume u1000000) u0 u50))
-        (base-score (var-get default-credit-score))
-        (score-adjustment (+ 
-            (/ (* repayment-rate u3) u1)  ;; 3x weight on repayment rate
-            (- u0 (/ (* default-rate u5) u1))  ;; 5x penalty for defaults
-            volume-factor
-        ))
-    )
-    (let (
-        (calculated-score (+ base-score score-adjustment))
-    )
-    (if (< calculated-score (var-get min-credit-score))
-        (var-get min-credit-score)
-        (if (> calculated-score (var-get max-credit-score))
-            (var-get max-credit-score)
-            calculated-score
+            (repayment-rate (if (is-eq total-loans u0)
+                u100
+                (/ (* successful-repayments u100) total-loans)
+            ))
+            (default-rate (if (is-eq total-loans u0)
+                u0
+                (/ (* defaults u100) total-loans)
+            ))
+            (volume-factor (if (< total-volume u1000000)
+                u0
+                u50
+            ))
+            (base-score (var-get default-credit-score))
+            (score-adjustment (+ (/ (* repayment-rate u3) u1) ;; 3x weight on repayment rate
+                (- u0 (/ (* default-rate u5) u1)) ;; 5x penalty for defaults
+                volume-factor
+            ))
         )
-    ))))
+        (let ((calculated-score (+ base-score score-adjustment)))
+            (if (< calculated-score (var-get min-credit-score))
+                (var-get min-credit-score)
+                (if (> calculated-score (var-get max-credit-score))
+                    (var-get max-credit-score)
+                    calculated-score
+                )
+            )
+        )
+    )
+)
 
 (define-private (update-credit-score-on-repayment
         (borrower principal)
@@ -151,8 +154,7 @@
         (was-on-time bool)
     )
     (let (
-        (current-score (default-to 
-            {
+            (current-score (default-to {
                 score: (var-get default-credit-score),
                 last-updated: (get-current-height),
                 total-loans: u0,
@@ -161,32 +163,35 @@
                 total-volume: u0,
                 avg-loan-duration: u0,
             }
-            (map-get? CreditScores borrower)
-        ))
-        (new-total-loans (+ (get total-loans current-score) u1))
-        (new-successful (if was-on-time 
-            (+ (get successful-repayments current-score) u1)
-            (get successful-repayments current-score)
-        ))
-        (new-defaults (if was-on-time
-            (get defaults current-score)
-            (+ (get defaults current-score) u1)
-        ))
-        (new-volume (+ (get total-volume current-score) loan-amount))
+                (map-get? CreditScores borrower)
+            ))
+            (new-total-loans (+ (get total-loans current-score) u1))
+            (new-successful (if was-on-time
+                (+ (get successful-repayments current-score) u1)
+                (get successful-repayments current-score)
+            ))
+            (new-defaults (if was-on-time
+                (get defaults current-score)
+                (+ (get defaults current-score) u1)
+            ))
+            (new-volume (+ (get total-volume current-score) loan-amount))
+        )
+        (let ((new-score (calculate-credit-score new-total-loans new-successful new-defaults
+                new-volume
+            )))
+            (map-set CreditScores borrower {
+                score: new-score,
+                last-updated: (get-current-height),
+                total-loans: new-total-loans,
+                successful-repayments: new-successful,
+                defaults: new-defaults,
+                total-volume: new-volume,
+                avg-loan-duration: (get avg-loan-duration current-score),
+            })
+            new-score
+        )
     )
-    (let (
-        (new-score (calculate-credit-score new-total-loans new-successful new-defaults new-volume))
-    )
-    (map-set CreditScores borrower {
-        score: new-score,
-        last-updated: (get-current-height),
-        total-loans: new-total-loans,
-        successful-repayments: new-successful,
-        defaults: new-defaults,
-        total-volume: new-volume,
-        avg-loan-duration: (get avg-loan-duration current-score),
-    })
-    new-score)))
+)
 
 ;; Credit Scoring System Read-Only Functions
 (define-read-only (get-credit-score (user principal))
@@ -212,37 +217,39 @@
 
 (define-read-only (calculate-interest-rate-discount (user principal))
     (let (
-        (credit-score (get-credit-score user))
-        (excellent-threshold u750)
-        (good-threshold u650)
-    )
-    (if (>= credit-score excellent-threshold)
-        u20  ;; 20% discount for excellent credit
-        (if (>= credit-score good-threshold)
-            u10  ;; 10% discount for good credit
-            u0   ;; No discount for fair/poor credit
+            (credit-score (get-credit-score user))
+            (excellent-threshold u750)
+            (good-threshold u650)
         )
-    ))
+        (if (>= credit-score excellent-threshold)
+            u20 ;; 20% discount for excellent credit
+            (if (>= credit-score good-threshold)
+                u10 ;; 10% discount for good credit
+                u0 ;; No discount for fair/poor credit
+            )
+        )
+    )
 )
 
 (define-read-only (get-recommended-collateral-ratio (user principal))
     (let (
-        (credit-score (get-credit-score user))
-        (base-ratio (var-get min-collateral-ratio))
-        (excellent-threshold u750)
-        (good-threshold u650)
-        (fair-threshold u550)
-    )
-    (if (>= credit-score excellent-threshold)
-        (/ (* base-ratio u80) u100)  ;; 20% reduction for excellent credit
-        (if (>= credit-score good-threshold)
-            (/ (* base-ratio u90) u100)  ;; 10% reduction for good credit
-            (if (>= credit-score fair-threshold)
-                base-ratio  ;; Standard ratio for fair credit
-                (/ (* base-ratio u120) u100)  ;; 20% increase for poor credit
+            (credit-score (get-credit-score user))
+            (base-ratio (var-get min-collateral-ratio))
+            (excellent-threshold u750)
+            (good-threshold u650)
+            (fair-threshold u550)
+        )
+        (if (>= credit-score excellent-threshold)
+            (/ (* base-ratio u80) u100) ;; 20% reduction for excellent credit
+            (if (>= credit-score good-threshold)
+                (/ (* base-ratio u90) u100) ;; 10% reduction for good credit
+                (if (>= credit-score fair-threshold)
+                    base-ratio ;; Standard ratio for fair credit
+                    (/ (* base-ratio u120) u100) ;; 20% increase for poor credit
+                )
             )
         )
-    ))
+    )
 )
 
 ;; Existing Functions (unchanged)
@@ -281,6 +288,30 @@
     )
 )
 
+(define-read-only (preview-loan-offer
+        (borrower principal)
+        (amount uint)
+        (duration uint)
+    )
+    (let (
+            (ratio (get-recommended-collateral-ratio borrower))
+            (min-collateral (/ (* amount ratio) u100))
+            (discount (calculate-interest-rate-discount borrower))
+            (base-rate u15)
+            (effective-rate (- base-rate (/ (* base-rate discount) u100)))
+            (max-rate (+ effective-rate u5))
+        )
+        {
+            borrower: borrower,
+            amount: amount,
+            duration: duration,
+            min-collateral: min-collateral,
+            min-interest-rate: effective-rate,
+            max-interest-rate: max-rate,
+        }
+    )
+)
+
 ;; Credit Scoring System Public Functions
 (define-public (set-credit-score-config
         (enabled bool)
@@ -290,8 +321,12 @@
     )
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
-        (asserts! (and (>= min-score u300) (<= max-score u850)) err-credit-score-invalid)
-        (asserts! (and (>= default-score min-score) (<= default-score max-score)) err-credit-score-invalid)
+        (asserts! (and (>= min-score u300) (<= max-score u850))
+            err-credit-score-invalid
+        )
+        (asserts! (and (>= default-score min-score) (<= default-score max-score))
+            err-credit-score-invalid
+        )
         (var-set credit-score-enabled enabled)
         (var-set min-credit-score min-score)
         (var-set max-credit-score max-score)
@@ -430,26 +465,26 @@
             (+ (get-collateral-balance tx-sender) (get collateral loan))
         )
         ;; Update credit score based on payment performance
-        (let (
-            (new-score (update-credit-score-on-repayment 
-                tx-sender 
-                (get amount loan) 
+        (let ((new-score (update-credit-score-on-repayment tx-sender (get amount loan)
                 was-on-time
-            ))
+            )))
+            ;; Record credit history entry
+            (map-set CreditHistory {
+                borrower: tx-sender,
+                loan-id: loan-id,
+            } {
+                loan-amount: (get amount loan),
+                interest-rate: (get interest-rate loan),
+                duration: (get duration loan),
+                repaid-on-time: was-on-time,
+                completion-height: current-height,
+                score-impact: (if was-on-time
+                    25
+                    -50
+                ),
+            })
+            (ok true)
         )
-        ;; Record credit history entry
-        (map-set CreditHistory {
-            borrower: tx-sender,
-            loan-id: loan-id,
-        } {
-            loan-amount: (get amount loan),
-            interest-rate: (get interest-rate loan),
-            duration: (get duration loan),
-            repaid-on-time: was-on-time,
-            completion-height: current-height,
-            score-impact: (if was-on-time 25 -50),
-        })
-        (ok true))
     )
 )
 
@@ -468,26 +503,23 @@
             (+ (get-collateral-balance (get lender loan)) (get collateral loan))
         )
         ;; Update borrower's credit score for default
-        (let (
-            (new-score (update-credit-score-on-repayment 
-                (get borrower loan)
-                (get amount loan)
-                false  ;; Not repaid on time
-            ))
+        (let ((new-score (update-credit-score-on-repayment (get borrower loan)
+                (get amount loan) false ;; Not repaid on time
+            )))
+            ;; Record credit history entry for liquidation
+            (map-set CreditHistory {
+                borrower: (get borrower loan),
+                loan-id: loan-id,
+            } {
+                loan-amount: (get amount loan),
+                interest-rate: (get interest-rate loan),
+                duration: (get duration loan),
+                repaid-on-time: false,
+                completion-height: current-height,
+                score-impact: -100,
+            })
+            (ok true)
         )
-        ;; Record credit history entry for liquidation
-        (map-set CreditHistory {
-            borrower: (get borrower loan),
-            loan-id: loan-id,
-        } {
-            loan-amount: (get amount loan),
-            interest-rate: (get interest-rate loan),
-            duration: (get duration loan),
-            repaid-on-time: false,
-            completion-height: current-height,
-            score-impact: -100,
-        })
-        (ok true))
     )
 )
 
