@@ -16,11 +16,13 @@
 ;; Credit Scoring System Error Constants
 (define-constant err-credit-score-invalid (err u120))
 (define-constant err-credit-history-not-found (err u121))
+(define-constant err-active-borrow-limit (err u122))
 
 (define-data-var platform-fee uint u1)
 (define-data-var min-collateral-ratio uint u150)
 (define-data-var renewal-fee-percentage uint u5)
 (define-data-var max-renewals uint u3)
+(define-data-var max-active-borrow-amount uint u100000000)
 
 ;; Credit Scoring System Configuration
 (define-data-var credit-score-enabled bool true)
@@ -49,6 +51,11 @@
 )
 
 (define-map CollateralVault
+    principal
+    uint
+)
+
+(define-map ActiveBorrowed
     principal
     uint
 )
@@ -352,6 +359,18 @@
     )
 )
 
+(define-read-only (get-active-borrowed (user principal))
+    (default-to u0 (map-get? ActiveBorrowed user))
+)
+
+(define-public (set-max-active-borrow-amount (new-max uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (var-set max-active-borrow-amount new-max)
+        (ok true)
+    )
+)
+
 ;; Enhanced existing functions with credit scoring integration
 (define-public (set-platform-fee (new-fee uint))
     (begin
@@ -397,6 +416,8 @@
             (current-height (get-current-height))
             (recommended-ratio (get-recommended-collateral-ratio tx-sender))
             (min-collateral-required (/ (* amount recommended-ratio) u100))
+            (current-active (default-to u0 (map-get? ActiveBorrowed tx-sender)))
+            (new-active (+ current-active amount))
         )
         (asserts! (and (> amount u0) (> collateral u0)) err-invalid-amount)
         (asserts! (>= (get-collateral-balance tx-sender) collateral)
@@ -406,6 +427,7 @@
             err-insufficient-collateral
         )
         (asserts! (<= interest-rate u100) err-invalid-amount)
+        (asserts! (<= new-active (var-get max-active-borrow-amount)) err-active-borrow-limit)
         (map-set Loans { loan-id: loan-id } {
             borrower: tx-sender,
             lender: tx-sender,
@@ -423,6 +445,7 @@
         (map-set CollateralVault tx-sender
             (- (get-collateral-balance tx-sender) collateral)
         )
+        (map-set ActiveBorrowed tx-sender new-active)
         (ok loan-id)
     )
 )
@@ -456,6 +479,8 @@
             (current-height (get-current-height))
             (due-height (+ (get start-height loan) (get duration loan)))
             (was-on-time (<= current-height due-height))
+            (current-active (default-to u0 (map-get? ActiveBorrowed tx-sender)))
+            (new-active (if (> current-active (get amount loan)) (- current-active (get amount loan)) u0))
         )
         (asserts! (is-eq (get borrower loan) tx-sender) err-unauthorized)
         (asserts! (is-eq (get status loan) "ACTIVE") err-loan-not-found)
@@ -464,11 +489,10 @@
         (map-set CollateralVault tx-sender
             (+ (get-collateral-balance tx-sender) (get collateral loan))
         )
-        ;; Update credit score based on payment performance
+        (map-set ActiveBorrowed tx-sender new-active)
         (let ((new-score (update-credit-score-on-repayment tx-sender (get amount loan)
                 was-on-time
             )))
-            ;; Record credit history entry
             (map-set CreditHistory {
                 borrower: tx-sender,
                 loan-id: loan-id,
@@ -492,6 +516,9 @@
     (let (
             (loan (unwrap! (get-loan loan-id) err-loan-not-found))
             (current-height (get-current-height))
+            (borrower (get borrower loan))
+            (current-active (default-to u0 (map-get? ActiveBorrowed borrower)))
+            (new-active (if (> current-active (get amount loan)) (- current-active (get amount loan)) u0))
         )
         (asserts! (is-eq (get status loan) "ACTIVE") err-loan-not-found)
         (asserts!
@@ -502,13 +529,12 @@
         (map-set CollateralVault (get lender loan)
             (+ (get-collateral-balance (get lender loan)) (get collateral loan))
         )
-        ;; Update borrower's credit score for default
-        (let ((new-score (update-credit-score-on-repayment (get borrower loan)
-                (get amount loan) false ;; Not repaid on time
+        (map-set ActiveBorrowed borrower new-active)
+        (let ((new-score (update-credit-score-on-repayment borrower
+                (get amount loan) false
             )))
-            ;; Record credit history entry for liquidation
             (map-set CreditHistory {
-                borrower: (get borrower loan),
+                borrower: borrower,
                 loan-id: loan-id,
             } {
                 loan-amount: (get amount loan),
